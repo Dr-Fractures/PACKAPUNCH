@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 #
-# whoswho.sh - Interactive nmap wrapper with auto subnet detection & indexed logging
+# packapunch.sh - Interactive nmap wrapper: pick your output, see time estimates,
+#                 get follow-up script scans based on what was found.
 #
-# Educational tool: shows the exact command being run and saves output to
-# indexed, timestamped files for later correlation/parsing by other tools.
-#
-# USAGE: ./whoswho.sh
-#   WHOSWHO_OUTDIR=/path ./whoswho.sh    override the output location
+# USAGE: ./packapunch.sh                  interactive scan
+#        ./packapunch.sh view <file>      re-filter a saved scan (no rescan)
+#        PACKAPUNCH_OUTDIR=/path ./packapunch.sh    override output location
 #
 # Stage selection:
-#   all          host discovery + ONE combined nmap command, no per-step prompts
+#   all          host discovery + ONE combined nmap command
 #   1,2,7 / 1-4  chosen stages, each confirmed individually
 #
 # Note: no `set -e` on purpose. Failed scans and declined prompts are
@@ -18,8 +17,8 @@ set -uo pipefail
 
 # ---------- Config ----------
 # Default output is under /tmp so results are cleared on reboot.
-# Set WHOSWHO_OUTDIR to persist scans elsewhere.
-OUTDIR="${WHOSWHO_OUTDIR:-/tmp/whoswho_scans}"
+# Set PACKAPUNCH_OUTDIR to persist scans elsewhere.
+OUTDIR="${PACKAPUNCH_OUTDIR:-/tmp/packapunch_scans}"
 TS="$(date +%Y%m%d_%H%M%S)"
 SESSION_DIR="${OUTDIR}/session_${TS}"
 INDEX_FILE="${SESSION_DIR}/00_index.txt"
@@ -27,6 +26,11 @@ STEP=0
 LAST_OUTFILE=""
 ALL_MODE=0        # 1 when the user picked "all"
 AUTO_CONFIRM=0    # 1 = skip the per-step "Run this command now?" prompt
+VIEW="1"          # selected output fields (Enter at the prompt keeps the last pick)
+VIEW_RE=""        # custom grep regex (field 9)
+HOSTCOUNT=1       # hosts the next scan is expected to touch
+GFILES=()         # grepable (-oG) results, used to suggest follow-ups
+declare -A DONE_FOLLOWUP=()
 
 # The "all" one-liner. -O needs root, so it's added only when running as root.
 ALL_FLAGS="-sV -sC -p- -T4"
@@ -117,6 +121,7 @@ valid_target() {
 
 # Custom nmap flags: letters, digits, space and a few safe punctuation chars.
 valid_flags() {
+    [[ " $1" == *" -o"* ]] && return 1   # output files are managed by the script
     [[ "$1" =~ ^-[A-Za-z0-9\ ._,:=/-]*$ ]]
 }
 
@@ -134,42 +139,141 @@ print_menu() {
     printf '  all) %-47s nmap -sn, then nmap %s\n' "Auto-run, no per-step prompts" "$ALL_FLAGS"
 }
 
-summarize_output() {
-    # Prints a short recap (hosts, open ports/services, OS guess) from an nmap output file.
-    local file="$1"
-    local hosts open_lines os_lines line port state svc
+# ---------- Time estimates ----------
+# Rough LAN figures in seconds per host. Firewalls, Wi-Fi and filtered ports
+# can make real scans much slower.
 
-    color "34" "---------------------- SUMMARY ----------------------"
+flags_cost() { # flags_cost "nmap flags" -> seconds per host
+    local f=" $1 " s=5
+    [[ "$f" == *" -sV "* ]] && s=$((s + 25))
+    [[ "$f" == *" -sC "* || "$f" == *"--script"* ]] && s=$((s + 15))
+    [[ "$f" == *" -O "* ]] && s=$((s + 10))
+    [[ "$f" == *" -A "* ]] && s=$((s + 55))
+    [[ "$f" == *"--top-ports 100 "* ]] && s=$((s > 10 ? s : 3))
+    [[ "$f" == *" -p- "* ]] && s=$((s + 90))
+    [[ "$f" == *" -sU "* ]] && s=$((s + 60))
+    [[ "$f" == *"vuln"* ]] && s=$((s + 150))
+    echo "$s"
+}
 
-    hosts=$(grep -E "^Nmap scan report for" "$file" 2>/dev/null || true)
-    if [[ -n "$hosts" ]]; then
-        while IFS= read -r line; do
-            color "36" "Host: ${line#Nmap scan report for }"
-        done <<< "$hosts"
+estimate() { # estimate "flags" hosts -> seconds (hosts are scanned in parallel)
+    local per n="$2"
+    if [[ " $1 " == *" -sn "* ]]; then
+        echo $((3 + n / 20))
+        return
     fi
+    per="$(flags_cost "$1")"
+    echo $((per + per * (n - 1) * 3 / 10))
+}
 
-    open_lines=$(grep -E "^[0-9]+/(tcp|udp)[[:space:]]+open" "$file" 2>/dev/null || true)
-    if [[ -n "$open_lines" ]]; then
-        printf "%-12s %-10s %s\n" "PORT" "STATE" "SERVICE/VERSION"
-        while IFS= read -r line; do
-            read -r port state svc <<< "$line"
-            printf "%-12s " "$port"
-            color "32" "$(printf '%-10s %s' "$state" "$svc")"
-        done <<< "$open_lines"
+fmt_time() {
+    local s="$1"
+    if   (( s < 60 ));   then echo "${s}s"
+    elif (( s < 3600 )); then echo "$((s / 60))m $((s % 60))s"
+    else echo "$((s / 3600))h $((s % 3600 / 60))m"
     fi
+}
 
-    os_lines=$(grep -E "^(OS details|Running|Aggressive OS guesses)" "$file" 2>/dev/null || true)
-    if [[ -n "$os_lines" ]]; then
-        while IFS= read -r line; do
-            color "35" "$line"
-        done <<< "$os_lines"
+time_range() { # time_range SECONDS -> "~low - high"
+    echo "~$(fmt_time $(( ($1 + 1) / 2 ))) - $(fmt_time $(($1 * 5 / 2)))"
+}
+
+count_hosts() { # count_hosts TARGET
+    if [[ "$1" =~ ^[0-9.]+/([0-9]+)$ ]] && (( BASH_REMATCH[1] <= 32 )); then
+        local n=$((1 << (32 - BASH_REMATCH[1])))
+        (( n > 2 )) && n=$((n - 2))
+        echo "$n"
+    elif [[ "$1" =~ ^[0-9.]+\.([0-9]+)-([0-9]+)$ ]] && (( 10#${BASH_REMATCH[2]} >= 10#${BASH_REMATCH[1]} )); then
+        echo $((10#${BASH_REMATCH[2]} - 10#${BASH_REMATCH[1]} + 1))
+    else
+        echo 1
     fi
+}
 
-    if [[ -z "$hosts" && -z "$open_lines" && -z "$os_lines" ]]; then
-        color "33" "(no notable results parsed - see full file for raw output)"
+# ---------- Output selection ----------
+
+choose_view() { # sets VIEW and VIEW_RE
+    local ans t ok rc
+    {
+        echo "What do you want to see from this scan?"
+        echo "  1) Open ports + service name    6) NSE script results"
+        echo "  2) Service versions             7) Vulnerabilities / CVEs"
+        echo "  3) All port states              8) Host up / latency"
+        echo "  4) OS / device info             9) Custom grep (your regex)"
+        echo "  5) MAC address / vendor"
+        echo "  a) all of 1-8                   r) raw nmap output"
+    } >&2
+    while true; do
+        ans="$(ask "Pick one or more, e.g. 1,4,6" "$VIEW")"
+        ans="${ans//[[:space:]]/}"
+        ans="${ans,,}"
+        [[ "$ans" == "a" || "$ans" == "r" ]] && break
+        ok=1
+        IFS=',' read -ra t <<< "$ans"
+        for rc in "${t[@]}"; do [[ "$rc" =~ ^[1-9]$ ]] || ok=0; done
+        (( ok && ${#t[@]} )) && break
+        color "31" "Use numbers 1-9 separated by commas, or a / r." >&2
+    done
+    VIEW="$ans"
+    if [[ ",$VIEW," == *,9,* ]]; then
+        while true; do
+            VIEW_RE="$(ask "grep -E pattern (case-insensitive)" "${VIEW_RE:-http|ssh}")"
+            printf '' | grep -E -- "$VIEW_RE" >/dev/null 2>&1
+            [[ $? -ne 2 ]] && break
+            color "31" "Invalid regex." >&2
+            VIEW_RE=""
+        done
     fi
+}
 
-    color "34" "-------------------------------------------------------"
+show_view() { # show_view FILE -> print only the chosen fields, grouped by host
+    local file="$1" v=",$VIEW,"
+    [[ -r "$file" ]] || { color "31" "Cannot read $file" >&2; return 1; }
+    color "34" "---------------------- RESULTS (view: $VIEW) ----------------------"
+    if [[ "$VIEW" == "r" ]]; then
+        cat "$file"
+    else
+        [[ "$VIEW" == "a" ]] && v=",2,3,4,5,6,7,8,"
+        V="$v" RE="${VIEW_RE:-}" awk '
+            function want(n) { return index(ENVIRON["V"], "," n ",") > 0 }
+            function hdr()   { if (host != "" && !shown) { print "\n== " host; shown = 1 } }
+            function out(s)  { hdr(); print "  " s; hits++ }
+            function ctx()   { if (port != "" && !portshown) { out(port); portshown = 1 } }
+            /^#/ { next }
+            /^Nmap scan report for / {
+                host = substr($0, 22); shown = 0; port = ""
+                if (want(8)) hdr()
+                next
+            }
+            {
+                custom = want(9) && tolower($0) ~ tolower(ENVIRON["RE"])
+            }
+            /^[0-9]+\/(tcp|udp|sctp) / {
+                port = $0; portshown = 0
+                if (want(3) || (want(2) && $2 ~ /^open/) || custom) { out($0); portshown = 1 }
+                else if (want(1) && $2 ~ /^open/) { out(sprintf("%-10s %-14s %s", $1, $2, $3)); portshown = 1 }
+                next
+            }
+            /^Host script results/ { port = "" }
+            /^\|/ {
+                if (want(6) || custom || (want(7) && $0 ~ /VULNERABLE|CVE-[0-9][0-9][0-9][0-9]-|State:|Risk factor/)) { ctx(); out($0) }
+                next
+            }
+            want(4) && /^(OS details|Running|Aggressive OS guesses|OS CPE|Service Info|Device type)/ { out($0); next }
+            want(5) && /^MAC Address/ { out($0); next }
+            want(8) && /^Host is / { out($0); next }
+            custom { out($0) }
+            END { if (!hits) print "(nothing matched - try another view; full output is saved)" }
+        ' "$file"
+    fi
+    color "34" "-------------------------------------------------------------------"
+}
+
+review_output() { # offer to re-grep the same results without rescanning
+    while confirm "Grep this same scan for different fields?"; do
+        choose_view
+        show_view "$1"
+    done
 }
 
 run_step() {
@@ -189,10 +293,17 @@ run_step() {
     cmd_str="${cmd_str% }"
     LAST_OUTFILE=""
 
+    local gfile="${SESSION_DIR}/${idx}_${suffix}.gnmap"
+    local est start flags_only
+    flags_only="${cmd[*]:1}"
+    est="$(estimate "$flags_only" "$HOSTCOUNT")"
+
     banner "STEP $idx: $label"
     color "35" "COMMAND TO RUN:"
     echo "  $cmd_str"
+    echo "  Estimated time: $(time_range "$est") ($HOSTCOUNT host(s))"
     echo
+    [[ "$ALL_MODE" == "1" && "$AUTO_CONFIRM" == "1" ]] || choose_view
 
     if [[ "$AUTO_CONFIRM" != "1" ]] && ! confirm "Run this command now?"; then
         color "31" "Skipped."
@@ -207,22 +318,206 @@ run_step() {
         echo "# ------------------------------------------------------------"
     } > "$outfile"
 
-    "${cmd[@]}" 2>&1 | tee -a "$outfile"
-    status="${PIPESTATUS[0]}"
+    start=$SECONDS
+    if [[ "$VIEW" == "r" ]]; then
+        "${cmd[@]}" -oG "$gfile" 2>&1 | tee -a "$outfile"
+        status="${PIPESTATUS[0]}"
+    else
+        # Full output goes to the file; only progress lines reach the screen.
+        "${cmd[@]}" -oG "$gfile" --stats-every 15s 2>&1 | tee -a "$outfile" \
+            | grep --line-buffered -E 'Timing:|^Stats:|QUITTING|[Ff]ailed'
+        status="${PIPESTATUS[0]}"
+    fi
 
     echo "# Finished: $(date -Iseconds) (exit $status)" >> "$outfile"
     echo "${idx} | ${label} | ${cmd_str} | ${outfile} | exit=${status}" >> "$INDEX_FILE"
+    [[ -s "$gfile" ]] && GFILES+=("$gfile")
 
     if [[ "$status" -ne 0 ]]; then
-        color "31" "nmap exited with status $status - output may be incomplete."
+        color "31" "nmap exited with status $status - output may be incomplete (see $outfile)."
     fi
-    color "32" "Saved: $outfile"
-    summarize_output "$outfile"
+    color "32" "Done in $(fmt_time $((SECONDS - start))). Full output: $outfile"
+    [[ "$VIEW" == "r" ]] || show_view "$outfile"
+    [[ "$ALL_MODE" == "1" && "$AUTO_CONFIRM" == "1" ]] || review_output "$outfile"
     echo
     LAST_OUTFILE="$outfile"
 }
 
+# ---------- Follow-up scans based on what was found ----------
+
+# key -> description | NSE scripts
+declare -A FU_DESC=(
+    [http]="Web: titles, headers, methods, common paths"
+    [tls]="TLS: certificate and cipher strength"
+    [ssh]="SSH: algorithms, host keys, auth methods"
+    [smb]="SMB: OS, protocols, signing, shares"
+    [ftp]="FTP: anonymous login, system info"
+    [smtp]="SMTP: supported commands, open relay"
+    [dns]="DNS: recursion, server ID"
+    [rdp]="RDP: encryption level, NTLM info"
+    [mysql]="MySQL: server info"
+    [mssql]="MS SQL: instance and NTLM info"
+    [ldap]="LDAP: root DSE"
+    [nfs]="NFS/RPC: exports and services"
+    [vnc]="VNC: protocol and auth types"
+    [telnet]="Telnet: encryption, banner"
+    [snmp]="SNMP: system info (UDP)"
+    [other]="Other services: banner grab"
+)
+declare -A FU_SCRIPTS=(
+    [http]="http-title,http-server-header,http-headers,http-methods,http-enum"
+    [tls]="ssl-cert,ssl-enum-ciphers"
+    [ssh]="ssh2-enum-algos,ssh-hostkey,ssh-auth-methods"
+    [smb]="smb-os-discovery,smb-protocols,smb2-security-mode,smb2-capabilities,smb-enum-shares"
+    [ftp]="ftp-anon,ftp-syst"
+    [smtp]="smtp-commands,smtp-open-relay"
+    [dns]="dns-recursion,dns-nsid"
+    [rdp]="rdp-enum-encryption,rdp-ntlm-info"
+    [mysql]="mysql-info"
+    [mssql]="ms-sql-info,ms-sql-ntlm-info"
+    [ldap]="ldap-rootdse"
+    [nfs]="nfs-showmount,rpcinfo"
+    [vnc]="vnc-info,vnc-title"
+    [telnet]="telnet-encryption,banner"
+    [snmp]="snmp-info,snmp-sysdescr"
+    [other]="banner"
+)
+FU_ORDER=(http tls ssh smb ftp smtp dns rdp mysql mssql ldap nfs vnc telnet snmp other)
+
+found_services() { # prints: host port proto service  (open ports only)
+    (( ${#GFILES[@]} )) || return 0
+    awk -F'\t' '
+        /^Host: / {
+            split($1, h, " ")
+            for (i = 2; i <= NF; i++) {
+                if ($i !~ /^Ports: /) continue
+                n = split(substr($i, 8), p, ", ")
+                for (j = 1; j <= n; j++) {
+                    split(p[j], f, "/")
+                    if (f[2] == "open") print h[2], f[1], f[3], (f[5] == "" ? "unknown" : f[5])
+                }
+            }
+        }
+    ' "${GFILES[@]}" | sort -u
+}
+
+categories_for() { # categories_for port proto service
+    local port="$1" proto="$2" svc="${3%\?}" hit=0
+    if [[ "$proto" == "udp" ]]; then
+        case "$svc" in
+            snmp) echo snmp ;;
+            domain) echo dns ;;
+        esac
+        return
+    fi
+    [[ "$svc" == ssl\|* || "$svc" == *https* || "$port" == 443 || "$port" == 8443 ]] && { echo tls; hit=1; }
+    case "$svc" in
+        *http*)                          echo http ;;
+        ssh)                             echo ssh ;;
+        microsoft-ds|netbios-ssn)        echo smb ;;
+        ftp)                             echo ftp ;;
+        smtp*|submission)                echo smtp ;;
+        domain)                          echo dns ;;
+        ms-wbt-server)                   echo rdp ;;
+        mysql)                           echo mysql ;;
+        ms-sql*)                         echo mssql ;;
+        ldap*)                           echo ldap ;;
+        nfs|rpcbind)                     echo nfs ;;
+        vnc*)                            echo vnc ;;
+        telnet)                          echo telnet ;;
+        *) (( hit )) || echo other ;;
+    esac
+}
+
+run_followup() { # run_followup "label" suffix scripts "host port proto" lines
+    local label="$1" suffix="$2" scripts="$3" data="$4"
+    local proto ports h
+    local -a hosts cmd
+    for proto in tcp udp; do
+        ports="$(awk -v p="$proto" '$3 == p {print $2}' <<< "$data" | sort -un | paste -sd,)"
+        [[ -n "$ports" ]] || continue
+        if [[ "$proto" == "udp" && $EUID -ne 0 ]]; then
+            color "33" "Skipping UDP follow-up: requires root."
+            continue
+        fi
+        mapfile -t hosts < <(awk -v p="$proto" '$3 == p {print $1}' <<< "$data" | sort -u)
+        cmd=(nmap -Pn -sV -T4)
+        [[ "$proto" == "udp" ]] && cmd+=(-sU)
+        cmd+=(--script "$scripts" -p "$ports" "${hosts[@]}")
+        HOSTCOUNT=${#hosts[@]}
+        run_step "$label" "$suffix" "${cmd[@]}"
+    done
+}
+
+followup_loop() {
+    local found host port proto svc cat key pick part n all_lines names
+    local -a keys picks
+    local -A data
+    AUTO_CONFIRM=0
+    while true; do
+        found="$(found_services)"
+        if [[ -z "$found" ]]; then
+            echo "No open ports recorded, so there are no follow-up scans to suggest."
+            return
+        fi
+        data=()
+        all_lines=""
+        while read -r host port proto svc; do
+            all_lines+="$host $port $proto"$'\n'
+            for cat in $(categories_for "$port" "$proto" "$svc"); do
+                data[$cat]+="$host $port $proto"$'\n'
+            done
+        done <<< "$found"
+
+        banner "Follow-up scans (based on services found)"
+        keys=()
+        n=0
+        for key in "${FU_ORDER[@]}"; do
+            [[ -n "${data[$key]:-}" ]] || continue
+            n=$((n + 1))
+            keys+=("$key")
+            names="$(awk 'NF {print $1 ":" $2}' <<< "${data[$key]}" | sort -u | head -4 | paste -sd' ')"
+            printf '  %2d) %-46s %s%s\n' "$n" "${FU_DESC[$key]}" "$names" \
+                "$([[ -n "${DONE_FOLLOWUP[$key]:-}" ]] && echo '  (done)')"
+        done
+        echo "   v) Vulnerability scripts against all open ports"
+        echo "   c) Your own NSE scripts against all open ports"
+        echo "   0) Finish"
+        echo
+        pick="$(ask "Run which follow-ups? e.g. 1,3" "0")"
+        pick="${pick//[[:space:]]/}"
+        [[ "$pick" == "0" ]] && return
+        IFS=',' read -ra picks <<< "${pick,,}"
+        for part in "${picks[@]}"; do
+            if [[ "$part" == "v" ]]; then
+                run_followup "Vulnerability scripts" "fu_vuln" "vuln" "$all_lines"
+            elif [[ "$part" == "c" ]]; then
+                names="$(ask "Script names or categories, comma separated" "default,safe")"
+                if [[ "$names" =~ ^[A-Za-z0-9*][A-Za-z0-9*_,.-]*$ ]]; then
+                    run_followup "Scripts: $names" "fu_custom" "$names" "$all_lines"
+                else
+                    color "31" "Invalid script list."
+                fi
+            elif [[ "$part" =~ ^[0-9]+$ ]] && (( 10#$part >= 1 && 10#$part <= ${#keys[@]} )); then
+                key="${keys[10#$part - 1]}"
+                run_followup "${FU_DESC[$key]}" "fu_$key" "${FU_SCRIPTS[$key]}" "${data[$key]}"
+                [[ -n "$LAST_OUTFILE" ]] && DONE_FOLLOWUP[$key]=1
+            else
+                color "31" "Ignoring: '$part'"
+            fi
+        done
+    done
+}
+
 # ---------- Preflight ----------
+
+if [[ "${1:-}" == "view" ]]; then
+    [[ -n "${2:-}" && -r "${2:-}" ]] || die "Usage: packapunch view <saved scan .txt>"
+    choose_view
+    show_view "$2"
+    review_output "$2"
+    exit 0
+fi
 
 command -v nmap >/dev/null 2>&1 || die "nmap not found. Install it first (sudo apt install nmap)."
 command -v ip   >/dev/null 2>&1 || die "'ip' (iproute2) not found."
@@ -234,7 +529,7 @@ mkdir -p "$SESSION_DIR" || die "Cannot create $SESSION_DIR"
 
 # ---------- Start ----------
 
-banner "Who's Who - Interactive Nmap Recon Wrapper"
+banner "PackAPunch - Interactive Nmap Recon Wrapper"
 echo
 color "31" "DISCLAIMER: Only scan networks and hosts you own or have explicit,"
 color "31" "written authorization to test. Unauthorized scanning may violate"
@@ -249,7 +544,7 @@ echo
 
 echo "Session output directory: $SESSION_DIR"
 {
-    echo "# Who's Who session $TS"
+    echo "# PackAPunch session $TS"
     echo "# idx | label | command | outfile | status"
 } > "$INDEX_FILE"
 
@@ -357,6 +652,39 @@ else
     echo "Selected stages: $CHOSEN"
 fi
 echo
+
+banner "Estimated Scan Time"
+N="$(count_hosts "$TARGET")"
+TOTAL=0
+plan_line() { # plan_line "label" "flags"
+    local s
+    s="$(estimate "$2" "$N")"
+    TOTAL=$((TOTAL + s))
+    printf '  %-52s %s\n' "$1" "$(time_range "$s")"
+}
+if [[ "$ALL_MODE" == "1" ]]; then
+    plan_line "${STAGE_LABEL[1]}" "-sn"
+    plan_line "Combined scan" "$ALL_FLAGS"
+else
+    for n in $CHOSEN; do
+        [[ "${STAGE_ROOT[$n]:-0}" == "1" && $EUID -ne 0 ]] && continue
+        if [[ "$n" == "$CUSTOM_STAGE" ]]; then
+            echo "  Custom flags: estimated after you type them"
+            continue
+        fi
+        plan_line "${STAGE_LABEL[$n]}" "${STAGE_FLAGS[$n]}"
+    done
+fi
+color "32" "  TOTAL: $(time_range "$TOTAL")"
+echo "  Worst case assumes all $N address(es) are live."
+[[ "${RUN_STAGE[1]}" == "1" ]] && echo "  Each step is re-estimated once live hosts are known."
+echo
+
+if [[ "$ALL_MODE" == "1" ]]; then
+    choose_view    # asked once so 'all' can run unattended
+    echo
+fi
+
 confirm "Proceed against $TARGET?" || { color "31" "Aborted by user."; exit 0; }
 echo
 
@@ -364,6 +692,7 @@ echo
 
 # Targets for later stages: the full target, or -iL <live hosts> after stage 1.
 TARGET_ARGS=("$TARGET")
+HOSTCOUNT="$(count_hosts "$TARGET")"
 
 if [[ "${RUN_STAGE[1]}" == "1" ]]; then
     read -ra flags <<< "${STAGE_FLAGS[1]}"
@@ -371,15 +700,12 @@ if [[ "${RUN_STAGE[1]}" == "1" ]]; then
 
     if [[ -n "$LAST_OUTFILE" ]]; then
         LIVE_HOSTS_FILE="${SESSION_DIR}/live_hosts.txt"
-        # Handles both "report for 10.0.0.5" and "report for name (10.0.0.5)"
-        sed -nE \
-            -e 's/^Nmap scan report for .*\(([0-9a-fA-F:.]+)\)$/\1/p;t' \
-            -e 's/^Nmap scan report for ([0-9a-fA-F:.]+)$/\1/p' \
-            "$LAST_OUTFILE" > "$LIVE_HOSTS_FILE"
+        awk '/^Host: / && /Status: Up/ {print $2}' "${LAST_OUTFILE%.txt}.gnmap" > "$LIVE_HOSTS_FILE" 2>/dev/null
 
         if [[ -s "$LIVE_HOSTS_FILE" ]]; then
             color "32" "Found $(wc -l < "$LIVE_HOSTS_FILE") live host(s). Saved to $LIVE_HOSTS_FILE"
             TARGET_ARGS=(-iL "$LIVE_HOSTS_FILE")
+            HOSTCOUNT="$(wc -l < "$LIVE_HOSTS_FILE")"
         else
             color "33" "No live hosts parsed (hosts may block ping)."
             # An unattended all-ports scan of the whole range is worth one extra check.
@@ -423,6 +749,14 @@ else
         run_step "$label" "${STAGE_SUFFIX[$n]}" nmap "${flags[@]}" "${TARGET_ARGS[@]}"
     done
 fi
+
+# ---------- Follow-ups ----------
+
+if [[ "$ALL_MODE" == "1" && -n "$LAST_OUTFILE" ]]; then
+    AUTO_CONFIRM=0
+    review_output "$LAST_OUTFILE"
+fi
+followup_loop
 
 # ---------- Wrap up ----------
 
