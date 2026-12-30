@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 #
 # PackAPunch - User-friendly Nmap scanner
@@ -30,6 +29,8 @@ STEP=0
 LAST_OUTFILE=""
 VIEW="a"
 VIEW_RE=""
+NSE=""
+PORT_ARGS=()
 TARGET=""
 HOSTCOUNT=1
 TARGET_ARGS=()
@@ -222,6 +223,74 @@ has_selection() {
 }
 
 # ============================================================
+# NSE SCRIPT SELECTION
+# ============================================================
+
+valid_scripts() {
+    [[ "$1" =~ ^[A-Za-z0-9*][A-Za-z0-9*_,.-]*$ ]] &&
+        nmap --script-help "$1" >/dev/null 2>&1
+}
+
+choose_scripts() {   # sets NSE; $1 = suggested default
+    local def="${1:-default}" ans item word out ok
+    local -a items
+    local -A preset=(
+        [1]=default [2]=safe [3]=vuln [4]=discovery
+        [5]="http-title,http-headers,http-methods,http-enum"
+        [6]="smb-os-discovery,smb-protocols,smb2-security-mode,smb-enum-shares"
+        [7]="ssh2-enum-algos,ssh-hostkey,ssh-auth-methods"
+        [8]="ssl-cert,ssl-enum-ciphers"
+        [9]="ftp-anon,ftp-syst"
+    )
+    banner "Which NSE Scripts?"
+    echo "  1) default     4) discovery    7) SSH"
+    echo "  2) safe        5) Web/HTTP     8) TLS/SSL"
+    echo "  3) vuln        6) SMB          9) FTP"
+    echo
+    echo "  Or type script names:  http-title,ssl-cert"
+    echo "  Search by keyword:     ?smb"
+    echo
+
+    while true; do
+        ans="$(ask "Scripts (numbers or names)" "$def")"
+        ans="${ans//[[:space:]]/}"
+
+        if [[ "$ans" == \?* ]]; then
+            word="${ans#\?}"
+            nmap --script-help "*${word//[^A-Za-z0-9_-]/}*" 2>/dev/null |
+                awk '/^[a-z0-9][a-z0-9_-]*$/ {print "    " $0}'
+            continue
+        fi
+
+        out=""
+        ok=1
+        IFS=',' read -ra items <<< "$ans"
+        for item in "${items[@]}"; do
+            [[ "$item" =~ ^[1-9]$ ]] && item="${preset[$item]}"
+            [[ -n "$item" ]] && out+="${out:+,}$item"
+        done
+        [[ -n "$out" ]] && valid_scripts "$out" || ok=0
+
+        (( ok )) && break
+        error "Unknown script or category. Try ?keyword to search."
+    done
+    NSE="$out"
+}
+
+choose_ports() {
+    local ans
+    while true; do
+        ans="$(ask "Ports: Enter = top 1000, 'all', or a list like 22,80,443" "top")"
+        case "$ans" in
+            top) PORT_ARGS=(); return ;;
+            all) PORT_ARGS=(-p-); return ;;
+        esac
+        [[ "$ans" =~ ^[0-9,-]+$ ]] && { PORT_ARGS=(-p "$ans"); return; }
+        error "Invalid port list."
+    done
+}
+
+# ============================================================
 # AUTOMATIC SCAN PLANNING
 # ============================================================
 
@@ -229,7 +298,7 @@ build_scan_flags() {
     SCAN_FLAGS=()
 
     if [[ "$VIEW" == "a" ]]; then
-        SCAN_FLAGS=(-sV --script default,vuln -p- -T4)
+        SCAN_FLAGS=(-sV --script "$NSE" -p- -T4)
 
         if [[ $EUID -eq 0 ]]; then
             SCAN_FLAGS+=(-O)
@@ -268,14 +337,13 @@ build_scan_flags() {
         fi
     fi
 
-    # NSE script results
-    if has_selection 6; then
-        SCAN_FLAGS+=(--script default)
-    fi
-
-    # Vulnerabilities
-    if has_selection 7; then
-        SCAN_FLAGS+=(-sV --script vuln)
+    # NSE scripts (6 = your pick, 7 = vuln checks)
+    if has_selection 6 || has_selection 7; then
+        [[ " ${SCAN_FLAGS[*]} " == *" -sV "* ]] || SCAN_FLAGS+=(-sV)
+        SCAN_FLAGS+=(--script "$NSE")
+        if ! has_selection 3; then
+            SCAN_FLAGS+=("${PORT_ARGS[@]}")
+        fi
     fi
 
     # If no port scanning is necessary, don't run a port scan.
@@ -283,7 +351,7 @@ build_scan_flags() {
         SCAN_FLAGS+=(-T4)
 
         # OS detection works best with open and closed ports.
-        if has_selection 4 && ! has_selection 3; then
+        if has_selection 4 && ! has_selection 3 && ((${#PORT_ARGS[@]} == 0)); then
             SCAN_FLAGS+=(--top-ports 1000)
         fi
     fi
@@ -511,7 +579,11 @@ run_step() {
 
     LAST_OUTFILE="$outfile"
 
-    show_view "$outfile"
+    if [[ "$suffix" != "discovery" ]]; then
+        choose_view
+        show_view "$outfile"
+        review_output "$outfile"
+    fi
 }
 
 # ============================================================
@@ -733,8 +805,9 @@ followup_loop() {
                 key="${keys[10#$part - 1]}"
 
                 if [[ -z "${DONE_FOLLOWUP[$key]:-}" ]]; then
+                    choose_scripts "${FU_SCRIPTS[$key]}"
                     run_followup "${FU_DESC[$key]}" "fu_$key" \
-                        "${FU_SCRIPTS[$key]}" "${data[$key]}"
+                        "$NSE" "${data[$key]}"
 
                     [[ -n "$LAST_OUTFILE" ]] && DONE_FOLLOWUP[$key]=1
                 else
@@ -869,6 +942,18 @@ success "Target selected: $TARGET"
 # ============================================================
 
 choose_view
+
+if [[ "$VIEW" == "a" ]]; then
+    choose_scripts "default,vuln"
+elif [[ "$VIEW" != "r" ]] && has_selection 6; then
+    choose_scripts "default"
+    has_selection 7 && [[ ",$NSE," != *,vuln,* ]] && NSE+=",vuln"
+    has_selection 3 || choose_ports
+elif [[ "$VIEW" != "r" ]] && has_selection 7; then
+    NSE="vuln"
+    has_selection 3 || choose_ports
+fi
+
 build_scan_flags
 
 # Determine whether a port scan is required.
@@ -967,8 +1052,9 @@ else
     fi
 fi
 
-# Display discovery-specific information when requested.
-if has_selection 5 || has_selection 8 || [[ "$VIEW" == "a" || "$VIEW" == "r" ]]; then
+echo
+sed 's/^/    /' "$HOST_DISCOVERY_FILE" 2>/dev/null
+if has_selection 5 || has_selection 8; then
     show_view "$DISCOVERY_OUTFILE"
 fi
 
@@ -982,10 +1068,6 @@ if (( PORT_SCAN )); then
 
     run_step "Information scan" "information" \
         nmap "${SCAN_FLAGS[@]}" "${TARGET_ARGS[@]}"
-
-    if [[ -n "$LAST_OUTFILE" ]]; then
-        show_view "$LAST_OUTFILE"
-    fi
 
 else
     success "No port scan required for the selected information."
